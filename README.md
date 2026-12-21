@@ -34,7 +34,7 @@ The CPU compiler stages preserve reference compiler behavior across real maps an
 ## GPU lighting
 
 GPU accelerated RAD is one of the largest additions. \
-With `-gpu`, Vulkan compute handles direct light gathering and transfer form factors, significantly reducing lighting and total compile times on supported maps. Unsupported maps automatically use the CPU path.
+With `-gpu`, Vulkan compute handles direct light gathering while the CPU prepares the light transfers for the bounces, reducing lighting and total compile times on supported maps. Unsupported maps automatically use the CPU path.
 
 Measured on `speedrun_celerior` using a Release build on a Ryzen 5 5600H and an RTX 3050 Laptop GPU:
 
@@ -45,18 +45,20 @@ Measured on `speedrun_celerior` using a Release build on a Ryzen 5 5600H and an 
 xychart-beta
     title "speedrun_celerior compile time (lower is better)"
     x-axis ["RAD CPU", "RAD -gpu", "Compile CPU", "Compile -gpu"]
-    y-axis "Wall time (seconds)" 0 --> 140
-    bar [110.60, 13.85, 126.22, 28.40]
+    y-axis "Wall time (seconds)" 0 --> 45
+    bar [24.11, 11.55, 39.11, 24.07]
 ```
 
 | Stage | Path | Run 1 | Run 2 | Run 3 | Average |
 |---|---|---:|---:|---:|---:|
-| RAD only | CPU | 108.48 s | 115.50 s | 107.82 s | 110.60 s |
-| RAD only | `-gpu` | 14.48 s | 14.12 s | 12.94 s | 13.85 s |
-| Full compile | CPU | 120.35 s | 131.54 s | 126.78 s | 126.22 s |
-| Full compile | `-gpu` | 28.11 s | 26.93 s | 30.16 s | 28.40 s |
+| RAD only | CPU | 22.49 s | 25.91 s | 23.94 s | 24.11 s |
+| RAD only | `-gpu` | 10.95 s | 12.49 s | 11.21 s | 11.55 s |
+| Full compile | CPU | 36.51 s | 42.55 s | 38.26 s | 39.11 s |
+| Full compile | `-gpu` | 24.11 s | 24.01 s | 24.08 s | 24.07 s |
 
-On this map, `-gpu` is 7.99× faster and reduces RAD wall time by 87.5%, and it is 4.44× faster for the full compile, reducing its wall time by 77.5%.
+On this map, `-gpu` is 2.09× faster and reduces RAD wall time by 52.1%, and it is 1.62× faster for the full compile, reducing its wall time by 38.5%.
+
+The CPU path uses AVX2 when the processor supports it and falls back to slower scalar code with identical output otherwise.
 
 ## Leak diagnostics
 
@@ -434,7 +436,7 @@ Quality and performance:
 |---|---|---|
 | `-extra` | Use a 3 by 3 sample grid for each lightmap luxel and raise the bounce default to `12`. An explicit `-bounce` value takes precedence and `-fast` disables both effects | Off |
 | `-fast` | Use faster sample gathering while disabling bounce lighting and soft sky sampling | Off |
-| `-gpu` | Use approximate Vulkan compute for direct light gathering and scalar transfer form factors. Unsupported work falls back to the CPU | Off |
+| `-gpu` | Use approximate Vulkan compute for direct light gathering. Unsupported work falls back to the CPU | Off |
 | `-bounce <n>` | Set the number of radiosity bounce passes. `-fast` forces the value to `0` | `8` or `12` with `-extra` |
 | `-chop <n>` | Set the base patch size for surfaces that are not accurate texlight emitters | `64` |
 | `-texchop <n>` | Set the base patch size for accurate texlight emitters | `32` |
