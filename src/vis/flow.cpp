@@ -1,4 +1,5 @@
 #include "internal.h"
+#include "separators.h"
 
 #include <algorithm>
 #include <cmath>
@@ -287,10 +288,38 @@ namespace vis
             bool fliptest;
             const unsigned numpoints = source->numpoints;
 
+            separator_batch batch;
+            const bool batched = numpoints >= 3 && numpoints <= max_batch_points
+                && pass->numpoints >= 3 && pass->numpoints <= max_batch_points
+                && separators_available();
+            if (batched)
+                find_separators(*source, *pass, batch);
+
             for (i = 0, l = 1; i < (int)numpoints; i++, l++)
             {
                 if (l == (int)numpoints)
                     l = 0;
+
+                if (batched && batch.result[i] != separator_result::unsure)
+                {
+                    if (batch.result[i] == separator_result::none)
+                        continue;
+                    sep_plane = batch.planes[i];
+                    if (flipclip)
+                    {
+                        math::scale(sep_plane.normal, -1.0f, sep_plane.normal);
+                        sep_plane.dist = -sep_plane.dist;
+                    }
+                    if (target == nullptr)
+                    {
+                        add_plane(stack, &sep_plane);
+                        continue;
+                    }
+                    target = chop_winding(target, stack, &sep_plane);
+                    if (!target)
+                        return nullptr;
+                    continue;
+                }
 
                 math::subtract(source->points[l], source->points[i], v1);
 

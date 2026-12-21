@@ -243,6 +243,7 @@ target_link_libraries(hltools_model PUBLIC hltools_format hltools_common)
 add_library(hltools_vis STATIC
     src/vis/vis.cpp
     src/vis/flow.cpp
+    src/vis/separators.cpp
 )
 target_include_directories(hltools_vis PUBLIC src)
 target_link_libraries(hltools_vis PUBLIC hltools_format hltools_math hltools_common)
