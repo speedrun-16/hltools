@@ -146,11 +146,55 @@ namespace rad
             unsigned max_patch = 0;
         };
 
-        // sets vis bits for all patches in the face
+        // the rays of one source patch that start at its origin, traced eight
+        // at a time. the bits are a set, so the order they arrive in is free
+        class vis_ray_batch
+        {
+        public:
+            vis_ray_batch(const rad_state &state, const vec3v &start, std::vector<byte> &bits)
+                : state_(state), start_(start), bits_(bits)
+            {
+            }
+
+            void add(const vec3v &stop, unsigned patchnum)
+            {
+                x_[count_] = stop[0];
+                y_[count_] = stop[1];
+                z_[count_] = stop[2];
+                patches_[count_] = patchnum;
+                if (++count_ == 8)
+                    flush();
+            }
+
+            void flush()
+            {
+                if (!count_)
+                    return;
+                const unsigned lanes = (1u << count_) - 1u;
+                const unsigned blocked = test_line_blocked8(state_, start_, x_, y_, z_, lanes);
+                for (unsigned i = 0; i < count_; i++)
+                {
+                    if (!(blocked >> i & 1))
+                        add_visible_patch(bits_, patches_[i]);
+                }
+                count_ = 0;
+            }
+
+        private:
+            const rad_state &state_;
+            const vec3v &start_;
+            std::vector<byte> &bits_;
+            float x_[8] = {}, y_[8] = {}, z_[8] = {};
+            unsigned patches_[8] = {};
+            unsigned count_ = 0;
+        };
+
+        // sets vis bits for all patches in the face. with a batch the caller
+        // flushes it after the last face
         void test_patch_to_face(rad_state &state, const unsigned patchnum, const int facenum,
                                 const byte *pvs, std::vector<byte> &bits,
                                 const vis_face_info &src_face, const vis_face_info &dst_face,
-                                bool has_opaque)
+                                bool has_opaque, vis_ray_batch *batch)
         {
             patch *pt = &state.patches[patchnum];
             patch *patch2 = state.face_patches[(size_t)facenum];
@@ -243,6 +287,12 @@ namespace rad
                     p2 = &origin2;
                 }
 
+                if (batch && (*p1)[0] == pt->origin[0] && (*p1)[1] == pt->origin[1]
+                    && (*p1)[2] == pt->origin[2])
+                {
+                    batch->add(*p2, m);
+                    continue;
+                }
                 if (test_line(state, *p1, *p2) != contents_empty)
                 {
                     continue;
@@ -367,10 +417,14 @@ namespace rad
                 const unsigned patchnum = (unsigned)(pt - state.patches.data());
                 tls_vis_bits.assign((state.num_patches + 7) / 8, 0);
                 const vis_face_info &src_info = face_info[(size_t)pt->facenumber];
+                vis_ray_batch batch(state, pt->origin, tls_vis_bits);
+                const bool batched = !has_opaque && packet_trace_available(state);
                 auto target = std::upper_bound(c.candidates.begin(), c.candidates.end(), pt->facenumber);
                 for (; target != c.candidates.end(); ++target)
                     test_patch_to_face(state, patchnum, *target, c.pvs.data(), tls_vis_bits,
-                                       src_info, face_info[(size_t)*target], has_opaque);
+                                       src_info, face_info[(size_t)*target], has_opaque,
+                                       batched ? &batch : nullptr);
+                batch.flush();
                 set_vis_column(state, patchnum, tls_vis_bits);
             }
         }
