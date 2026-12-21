@@ -1,5 +1,6 @@
 #include "gpu.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -10,6 +11,7 @@
 #include <vulkan/vulkan.h>
 
 #ifdef _WIN32
+#define NOMINMAX
 #include <windows.h>
 #else
 #include <dlfcn.h>
@@ -74,6 +76,7 @@ namespace rad
                 PFN_vkCmdBindDescriptorSets CmdBindDescriptorSets = nullptr;
                 PFN_vkCmdPushConstants CmdPushConstants = nullptr;
                 PFN_vkCmdDispatch CmdDispatch = nullptr;
+                PFN_vkCmdFillBuffer CmdFillBuffer = nullptr;
                 PFN_vkCmdCopyBuffer CmdCopyBuffer = nullptr;
                 PFN_vkCmdPipelineBarrier CmdPipelineBarrier = nullptr;
                 PFN_vkCreateFence CreateFence = nullptr;
@@ -358,6 +361,7 @@ namespace rad
                 g.fn.CmdPushConstants = (PFN_vkCmdPushConstants)device_fn("vkCmdPushConstants");
                 g.fn.CmdDispatch = (PFN_vkCmdDispatch)device_fn("vkCmdDispatch");
                 g.fn.CmdCopyBuffer = (PFN_vkCmdCopyBuffer)device_fn("vkCmdCopyBuffer");
+                g.fn.CmdFillBuffer = (PFN_vkCmdFillBuffer)device_fn("vkCmdFillBuffer");
                 g.fn.CmdPipelineBarrier = (PFN_vkCmdPipelineBarrier)device_fn("vkCmdPipelineBarrier");
                 g.fn.CreateFence = (PFN_vkCreateFence)device_fn("vkCreateFence");
                 g.fn.ResetFences = (PFN_vkResetFences)device_fn("vkResetFences");
@@ -475,6 +479,20 @@ namespace rad
                 return create_buffer(out, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
                                      | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true);
+            }
+
+            // a buffer the cpu reads back. plain host visible memory is usually
+            // write combined, and reading that costs many times what cached
+            // memory does
+            bool create_readback_buffer(gpu_buffer &out, VkDeviceSize size)
+            {
+                constexpr VkMemoryPropertyFlags wanted =
+                    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+                if (create_buffer(out, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                  wanted | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, true))
+                    return true;
+                out.destroy();
+                return create_buffer(out, size, VK_BUFFER_USAGE_TRANSFER_DST_BIT, wanted, true);
             }
 
             // read only scene data the kernels index at random (bsp nodes,
@@ -870,7 +888,8 @@ namespace rad
                 VkDescriptorSet set = VK_NULL_HANDLE;
                 gpu_buffer scene_bufs[8]; // tnodes, lightleafs, lights, sun,
                                           // sky, vis list, face gap, vis range
-                gpu_buffer item_buf, near_buf, result_buf, readback_buf;
+                gpu_buffer item_buf, near_buf, near_readback_buf, result_buf, readback_buf;
+                size_t near_guess = 0; // pairs copied back with the dispatch
                 VkPipeline pipeline = VK_NULL_HANDLE;              // fp64 or f32 variant
                 VkPipelineLayout pipeline_layout = VK_NULL_HANDLE; // (unowned)
                 uint32_t max_items = 0;
@@ -912,6 +931,7 @@ namespace rad
                     b.destroy();
                 gsess.item_buf.destroy();
                 gsess.near_buf.destroy();
+                gsess.near_readback_buf.destroy();
                 gsess.result_buf.destroy();
                 gsess.readback_buf.destroy();
                 if (gsess.pool)
@@ -1036,16 +1056,16 @@ namespace rad
                           vis_range.size() * sizeof(uint32_t))
                 && create_host_buffer(gsess.item_buf,
                                       (VkDeviceSize)max_chunk_items * sizeof(work_item_gpu))
-                && create_buffer(gsess.near_buf, near_size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-                                 | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true)
+                // every near pair bumps the counter, so keep it off the bus
+                && create_buffer(gsess.near_buf, near_size,
+                                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+                                 | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                                 VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false)
+                && create_readback_buffer(gsess.near_readback_buf, near_size)
                 && create_buffer(gsess.result_buf, results_size,
                                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, false)
-                && create_buffer(gsess.readback_buf, results_size,
-                                 VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                                 VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
-                                 | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, true)
+                && create_readback_buffer(gsess.readback_buf, results_size)
                 && staged.flush();
             if (!ok)
             {
@@ -1131,7 +1151,6 @@ namespace rad
             }
 
             std::memcpy(gsess.item_buf.mapped, items, count * sizeof(work_item_gpu));
-            std::memset(gsess.near_buf.mapped, 0, 16); // near pair counter + padding
 
             struct push_params
             {
@@ -1163,6 +1182,14 @@ namespace rad
             VkCommandBufferBeginInfo cbbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
             cbbi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
             g.fn.BeginCommandBuffer(g.command_buffer, &cbbi);
+            // near pair counter + padding
+            g.fn.CmdFillBuffer(g.command_buffer, gsess.near_buf.buffer, 0, 16, 0);
+            VkMemoryBarrier cleared = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            cleared.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            cleared.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            g.fn.CmdPipelineBarrier(g.command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &cleared,
+                                    0, nullptr, 0, nullptr);
             g.fn.CmdBindPipeline(g.command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE, gsess.pipeline);
             g.fn.CmdBindDescriptorSets(g.command_buffer, VK_PIPELINE_BIND_POINT_COMPUTE,
                                        gsess.pipeline_layout, 0, 1, &gsess.set, 0, nullptr);
@@ -1178,6 +1205,13 @@ namespace rad
             VkBufferCopy region = {0, 0, results_size};
             g.fn.CmdCopyBuffer(g.command_buffer, gsess.result_buf.buffer,
                                gsess.readback_buf.buffer, 1, &region);
+            // the pair count is only known afterwards: copy about as many as
+            // recent dispatches produced and fetch the rest when that falls short
+            const size_t near_copied = std::min((size_t)gsess.max_near,
+                                                std::max((size_t)4096, gsess.near_guess));
+            VkBufferCopy near_region = {0, 0, 16 + (VkDeviceSize)near_copied * sizeof(near_pair)};
+            g.fn.CmdCopyBuffer(g.command_buffer, gsess.near_buf.buffer,
+                               gsess.near_readback_buf.buffer, 1, &near_region);
             VkMemoryBarrier to_host = {VK_STRUCTURE_TYPE_MEMORY_BARRIER};
             to_host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
             to_host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
@@ -1201,14 +1235,35 @@ namespace rad
                 return false;
             }
 
-            const uint32_t near_count = *(const uint32_t *)gsess.near_buf.mapped;
+            const uint32_t near_count = *(const uint32_t *)gsess.near_readback_buf.mapped;
             if (near_count > gsess.max_near)
             {
                 g.error = "gather_batch: near pair buffer overflow";
                 return false;
             }
+            if (near_count > near_copied)
+            {
+                VkBufferCopy rest = {near_region.size, near_region.size,
+                                     (VkDeviceSize)(near_count - near_copied) * sizeof(near_pair)};
+                g.fn.ResetCommandPool(g.device, g.command_pool, 0);
+                g.fn.BeginCommandBuffer(g.command_buffer, &cbbi);
+                g.fn.CmdCopyBuffer(g.command_buffer, gsess.near_buf.buffer,
+                                   gsess.near_readback_buf.buffer, 1, &rest);
+                g.fn.CmdPipelineBarrier(g.command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                        VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &to_host,
+                                        0, nullptr, 0, nullptr);
+                g.fn.EndCommandBuffer(g.command_buffer);
+                g.fn.ResetFences(g.device, 1, &g.fence);
+                if (g.fn.QueueSubmit(g.queue, 1, &submit, g.fence) != VK_SUCCESS
+                    || g.fn.WaitForFences(g.device, 1, &g.fence, VK_TRUE, ~0ull) != VK_SUCCESS)
+                {
+                    g.error = "gather_batch: near pair readback failed (device lost?)";
+                    return false;
+                }
+            }
+            gsess.near_guess = std::max((size_t)near_count + near_count / 2, gsess.near_guess / 2);
             near_pairs.resize(near_count);
-            std::memcpy(near_pairs.data(), (const unsigned char *)gsess.near_buf.mapped + 16,
+            std::memcpy(near_pairs.data(), (const unsigned char *)gsess.near_readback_buf.mapped + 16,
                         (size_t)near_count * sizeof(near_pair));
 
             std::memcpy(results.data_at(first_result), gsess.readback_buf.mapped, (size_t)results_size);
