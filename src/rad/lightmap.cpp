@@ -1,6 +1,8 @@
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 
 #include "../common/error.h"
 #include "../common/log.h"
@@ -1581,6 +1583,108 @@ namespace rad
 
     namespace
     {
+        // what cull_lights8 may assume about each light; every shortcut here
+        // has to stay on the safe side of the tests in gather_sample_light
+        void build_light_cull_table(rad_state &state)
+        {
+            light_cull_table &t = state.lightcull;
+            const size_t n = state.lightarray.size();
+            for (std::vector<float> *v : {&t.ox, &t.oy, &t.oz, &t.nx, &t.ny, &t.nz, &t.far_sq,
+                                          &t.tx, &t.ty, &t.tz, &t.ir, &t.ig, &t.ib, &t.area})
+                v->assign(n + 8, 0.0f);
+            t.flags.assign(n + 8, 0);
+            t.style.assign(n + 8, 0);
+            for (size_t i = 0; i < n; i++)
+            {
+                const directlight &l = state.lightarray[i];
+                t.tx[i] = t.ox[i] = l.origin[0];
+                t.ty[i] = t.oy[i] = l.origin[1];
+                t.tz[i] = t.oz[i] = l.origin[2];
+                t.ir[i] = l.intensity[0];
+                t.ig[i] = l.intensity[1];
+                t.ib[i] = l.intensity[2];
+                t.area[i] = l.patch_area;
+                t.style[i] = l.style;
+                if (l.type == emit_type::skylight)
+                {
+                    t.flags[i] = light_step0 | light_step1;
+                    t.far_sq[i] = std::numeric_limits<float>::infinity();
+                    continue;
+                }
+                if (l.intensity[0] || l.intensity[1] || l.intensity[2])
+                    t.flags[i] = l.topatch ? light_step1 : light_step0;
+                if (l.type == emit_type::surface)
+                {
+                    t.ox[i] -= patch_hunt_offset * l.normal[0];
+                    t.oy[i] -= patch_hunt_offset * l.normal[1];
+                    t.oz[i] -= patch_hunt_offset * l.normal[2];
+                    t.nx[i] = l.normal[0];
+                    t.ny[i] = l.normal[1];
+                    t.nz[i] = l.normal[2];
+                    // a spotlight cone widens the range by up to 2
+                    const float range = l.patch_emitter_range * (l.stopdot > 0.0 ? 2.0f : 1.0f) + 1.0f;
+                    t.far_sq[i] = range * range;
+                    if (!(l.stopdot > 0.0) && !(l.texlightgap > 0))
+                        t.flags[i] |= light_plain;
+                }
+                else
+                {
+                    // a soft light traces its disc instead of one ray
+                    t.far_sq[i] = l.radius > 0 ? std::numeric_limits<float>::infinity() : -1.0f;
+                }
+            }
+        }
+
+        // drops the lights that cannot reach the sample or whose shadow ray is
+        // blocked, eight at a time. what remains keeps the light order, so the
+        // caller accumulates exactly what it would have without the cull
+        void collect_reaching_lights(const rad_state &state, const vec3v &pos, const vec3v &normal,
+                                     int step, const std::vector<int> &vis_lightleafs,
+                                     std::vector<int> &out)
+        {
+            const light_cull_table &t = state.lightcull;
+            out.clear();
+            for (size_t v = 0; v < vis_lightleafs.size();)
+            {
+                // neighbouring lit leaves hold consecutive lights
+                const lightleaf &ll = state.lightleafs[(size_t)vis_lightleafs[v]];
+                const int first = ll.firstlight;
+                int count = ll.numlights;
+                for (v++; v < vis_lightleafs.size() && vis_lightleafs[v] == vis_lightleafs[v - 1] + 1; v++)
+                    count += state.lightleafs[(size_t)vis_lightleafs[v]].numlights;
+                cull_lights8(t, first, count, pos, normal, step, out);
+            }
+
+            float x[8], y[8], z[8];
+            size_t slot[8];
+            unsigned lanes = 0;
+            auto flush = [&]()
+            {
+                unsigned blocked = test_line_blocked8(state, pos, x, y, z, (1u << lanes) - 1u);
+                for (unsigned k = 0; k < lanes; k++)
+                {
+                    if (blocked >> k & 1)
+                        out[slot[k]] = -1;
+                }
+                lanes = 0;
+            };
+            for (size_t k = 0; k < out.size(); k++)
+            {
+                if (!(out[k] & 1))
+                    continue;
+                const size_t light = (size_t)(out[k] >> 1);
+                x[lanes] = t.tx[light];
+                y[lanes] = t.ty[light];
+                z[lanes] = t.tz[light];
+                slot[lanes] = k;
+                if (++lanes == 8)
+                    flush();
+            }
+            if (lanes)
+                flush();
+            out.erase(std::remove(out.begin(), out.end(), -1), out.end());
+        }
+
         // builds the compact per leaf light list the sample gather iterates
         void build_light_leaf_list(rad_state &state)
         {
@@ -1621,6 +1725,7 @@ namespace rad
                     state.lightleafs.push_back(ll);
                 }
             }
+            build_light_cull_table(state);
         }
 
         // formats an integer with thousands separators like the reference commanum
@@ -2560,19 +2665,64 @@ namespace rad
                 }
             };
 
-            const int leaf_count = vis_lightleafs
+            // with the lights culled and their far shadow rays traced up front,
+            // the loops below walk the survivors as one list
+            thread_local std::vector<int> reaching;
+            const bool culled = vis_lightleafs && packet_trace_available(state);
+            if (culled)
+                collect_reaching_lights(state, pos, normal, step, *vis_lightleafs, reaching);
+            const bool shade_packets = culled && !lighting_diversify && !shadowtests_active;
+
+            const int leaf_count = culled ? (reaching.empty() ? 0 : 1)
+                : vis_lightleafs
                 ? (int)vis_lightleafs->size()
                 : (int)state.lightleafs.size();
             for (int vidx = 0; vidx < leaf_count; vidx++)
             {
-                const int ileaf = vis_lightleafs ? (*vis_lightleafs)[(size_t)vidx] : vidx;
+                const int ileaf = culled ? 0 : vis_lightleafs ? (*vis_lightleafs)[(size_t)vidx] : vidx;
                 i = state.lightleafs[(size_t)ileaf].leafnum;
                 {
                     if (vis_lightleafs || (i == 0 ? state.options.sky_lighting_fix : pvs[(i - 1) >> 3] & (1 << ((i - 1) & 7))))
                     {
-                        directlight *lend = state.lightarray.data() + state.lightleafs[(size_t)ileaf].firstlight + state.lightleafs[(size_t)ileaf].numlights;
-                        for (l = state.lightarray.data() + state.lightleafs[(size_t)ileaf].firstlight; l < lend; l++)
+                        const int light_first = culled ? 0 : state.lightleafs[(size_t)ileaf].firstlight;
+                        const int light_last = light_first
+                            + (culled ? (int)reaching.size() : state.lightleafs[(size_t)ileaf].numlights);
+                        for (int li = light_first; li < light_last; li++)
                         {
+                            if (shade_packets)
+                            {
+                                // most of the list: far texlights whose shadow
+                                // ray is clear. shade them eight at a time and
+                                // add them up in list order
+                                const light_cull_table &t = state.lightcull;
+                                int count = 0;
+                                while (count < 8 && li + count < light_last
+                                       && (reaching[(size_t)(li + count)] & 1)
+                                       && (t.flags[(size_t)(reaching[(size_t)(li + count)] >> 1)] & light_plain))
+                                    count++;
+                                if (count)
+                                {
+                                    float ratios[8];
+                                    const unsigned lit = shade_lights8(t, &reaching[(size_t)li], count,
+                                                                       pos, normal, ratios);
+                                    for (int k = 0; k < count; k++)
+                                    {
+                                        if (!(lit >> k & 1))
+                                            continue;
+                                        const size_t light = (size_t)(reaching[(size_t)(li + k)] >> 1);
+                                        vec3v add{t.ir[light] * ratios[k], t.ig[light] * ratios[k],
+                                                  t.ib[light] * ratios[k]};
+                                        style = t.style[light];
+                                        adds_touch(style);
+                                        math::add(adds[style], add, adds[style]);
+                                    }
+                                    li += count - 1;
+                                    continue;
+                                }
+                            }
+                            l = &state.lightarray[(size_t)(culled ? reaching[(size_t)li] >> 1 : li)];
+                            // the shadow ray to the light origin is already known to be clear
+                            bool ray_clear = culled && (reaching[(size_t)li] & 1);
                             // skylights work fundamentally differently than normal lights
                             if (l->type == emit_type::skylight)
                             {
@@ -2845,6 +2995,12 @@ namespace rad
                                             ratio = 0.0;
                                         }
                                         get_alternate_origin(state, pos, normal, l->source_patch, testline_origin);
+                                        // cheaper than the sight area, which a blocked light has no use for
+                                        if (test_line(state, pos, testline_origin) != contents_empty)
+                                        {
+                                            continue;
+                                        }
+                                        ray_clear = true;
                                         vec_t sightarea;
                                         int skylevel = l->source_patch->emitter_skylevel;
                                         if (l->stopdot > 0.0) // stopdot2 > 00 or stopdot > 00
@@ -2948,7 +3104,7 @@ namespace rad
                                 }
                                 else
                                 {
-                                    if (test_line(state, pos, testline_origin) != contents_empty)
+                                    if (!ray_clear && test_line(state, pos, testline_origin) != contents_empty)
                                     {
                                         continue;
                                     }

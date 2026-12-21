@@ -307,6 +307,7 @@ add_library(hltools_rad STATIC
     src/rad/studio.cpp
     src/rad/textures.cpp
     src/rad/trace.cpp
+    src/rad/trace_packet.cpp
     src/rad/transfers.cpp
     src/rad/transparency.cpp
     src/rad/util.cpp

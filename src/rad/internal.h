@@ -16,6 +16,7 @@
 #include "../math/vector.h"
 #include "../math/winding.h"
 #include "rad.h"
+#include "trace_packet.h"
 
 // shared state and cross module declarations for the rad stage the stage keeps
 // the reference's data shapes (patch pool with intrusive next pointers, per face
@@ -547,6 +548,7 @@ namespace rad
         std::vector<directlight *> directlights;
         std::vector<lightleaf> lightleafs;
         std::vector<directlight> lightarray;
+        light_cull_table lightcull; // same order as lightarray
 
         // per face computed light samples
         std::vector<facelight> facelights;
