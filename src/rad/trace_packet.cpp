@@ -26,6 +26,7 @@ namespace rad
     namespace
     {
         constexpr int packet_stack_size = 128;
+        constexpr int sky_stack_size = packet_stack_size * 3; // a node can leave three frames
 
         struct alignas(32) packet_frame
         {
@@ -39,6 +40,42 @@ namespace rad
             const __m256i bits = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
             return _mm256_castsi256_ps(_mm256_cmpeq_epi32(
                 _mm256_and_si256(_mm256_set1_epi32((int)mask), bits), bits));
+        }
+
+        // the signed distances of both segment ends to a node's plane
+        HLTOOLS_TARGET_AVX2 inline void plane_distances(const tnode &tn, const __m256 &sx, const __m256 &sy,
+                                                        const __m256 &sz, const __m256 &ex, const __m256 &ey,
+                                                        const __m256 &ez, __m256 &front, __m256 &back)
+        {
+            const __m256 dist = _mm256_set1_ps(tn.dist);
+            switch (tn.type)
+            {
+            case plane_x:
+                front = _mm256_sub_ps(sx, dist);
+                back = _mm256_sub_ps(ex, dist);
+                break;
+            case plane_y:
+                front = _mm256_sub_ps(sy, dist);
+                back = _mm256_sub_ps(ey, dist);
+                break;
+            case plane_z:
+                front = _mm256_sub_ps(sz, dist);
+                back = _mm256_sub_ps(ez, dist);
+                break;
+            default:
+            {
+                const __m256 nx = _mm256_set1_ps(tn.normal[0]);
+                const __m256 ny = _mm256_set1_ps(tn.normal[1]);
+                const __m256 nz = _mm256_set1_ps(tn.normal[2]);
+                front = _mm256_sub_ps(
+                    _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(sx, nx), _mm256_mul_ps(sy, ny)),
+                                  _mm256_mul_ps(sz, nz)), dist);
+                back = _mm256_sub_ps(
+                    _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(ex, nx), _mm256_mul_ps(ey, ny)),
+                                  _mm256_mul_ps(ez, nz)), dist);
+                break;
+            }
+            }
         }
     }
 
@@ -80,36 +117,8 @@ namespace rad
             while (node >= 0)
             {
                 const tnode *tn = &tnodes[(size_t)node];
-                const __m256 dist = _mm256_set1_ps(tn->dist);
                 __m256 front, back;
-                switch (tn->type)
-                {
-                case plane_x:
-                    front = _mm256_sub_ps(sx, dist);
-                    back = _mm256_sub_ps(ex, dist);
-                    break;
-                case plane_y:
-                    front = _mm256_sub_ps(sy, dist);
-                    back = _mm256_sub_ps(ey, dist);
-                    break;
-                case plane_z:
-                    front = _mm256_sub_ps(sz, dist);
-                    back = _mm256_sub_ps(ez, dist);
-                    break;
-                default:
-                {
-                    const __m256 nx = _mm256_set1_ps(tn->normal[0]);
-                    const __m256 ny = _mm256_set1_ps(tn->normal[1]);
-                    const __m256 nz = _mm256_set1_ps(tn->normal[2]);
-                    front = _mm256_sub_ps(
-                        _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(sx, nx), _mm256_mul_ps(sy, ny)),
-                                      _mm256_mul_ps(sz, nz)), dist);
-                    back = _mm256_sub_ps(
-                        _mm256_add_ps(_mm256_add_ps(_mm256_mul_ps(ex, nx), _mm256_mul_ps(ey, ny)),
-                                      _mm256_mul_ps(ez, nz)), dist);
-                    break;
-                }
-                }
+                plane_distances(*tn, sx, sy, sz, ex, ey, ez, front, back);
 
                 // both ends beyond the plane on one side
                 const unsigned in_front = mask & (unsigned)_mm256_movemask_ps(
@@ -261,6 +270,153 @@ namespace rad
             ey = next.ey;
             ez = next.ez;
         }
+    }
+
+    // unlike above the answer depends on the order here: sky only counts when no
+    // solid leaf comes first. so every lane walks its near child before its far
+    // one, also when the lanes cross a plane in opposite directions. a lane that
+    // lies in a plane needs the special rules test_line has for that and is
+    // handed to it
+    HLTOOLS_TARGET_AVX2 unsigned test_line_sky8(const rad_state &state, const vec3v &start,
+                                                const float *stop_x, const float *stop_y,
+                                                const float *stop_z, unsigned lanes)
+    {
+        const tnode *const tnodes = state.tnodes.data();
+        const __m256 half_eps = _mm256_set1_ps(0.02f); // as in test_line
+        const __m256 neg_half_eps = _mm256_set1_ps(-0.02f);
+        const __m256 eps = _mm256_set1_ps(0.04f);
+        const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+        const __m256 zero = _mm256_setzero_ps();
+        const __m256 one = _mm256_set1_ps(1.0f);
+
+        packet_frame stack[sky_stack_size];
+        int depth = 0;
+
+        __m256 sx = _mm256_set1_ps(start[0]);
+        __m256 sy = _mm256_set1_ps(start[1]);
+        __m256 sz = _mm256_set1_ps(start[2]);
+        __m256 ex = _mm256_loadu_ps(stop_x);
+        __m256 ey = _mm256_loadu_ps(stop_y);
+        __m256 ez = _mm256_loadu_ps(stop_z);
+
+        __m256i linecontent = _mm256_setzero_si256();
+        unsigned sky = 0;
+        unsigned in_plane = 0;
+        unsigned done = 0;
+        unsigned mask = lanes;
+        int node = 0;
+
+        for (;;)
+        {
+            while (node >= 0 && mask)
+            {
+                const tnode *tn = &tnodes[(size_t)node];
+                __m256 front, back;
+                plane_distances(*tn, sx, sy, sz, ex, ey, ez, front, back);
+
+                const unsigned in_front = mask & (unsigned)_mm256_movemask_ps(
+                    _mm256_and_ps(_mm256_cmp_ps(front, half_eps, _CMP_GT_OQ),
+                                  _mm256_cmp_ps(back, half_eps, _CMP_GT_OQ)));
+                if (in_front == mask)
+                {
+                    node = tn->children[0];
+                    continue;
+                }
+                const unsigned behind = mask & (unsigned)_mm256_movemask_ps(
+                    _mm256_and_ps(_mm256_cmp_ps(front, neg_half_eps, _CMP_LT_OQ),
+                                  _mm256_cmp_ps(back, neg_half_eps, _CMP_LT_OQ)));
+                if (behind == mask)
+                {
+                    node = tn->children[1];
+                    continue;
+                }
+
+                unsigned crossing = mask & ~(in_front | behind);
+                if (crossing)
+                {
+                    const unsigned coplanar = crossing & (unsigned)_mm256_movemask_ps(_mm256_and_ps(
+                        _mm256_cmp_ps(_mm256_and_ps(front, abs_mask), eps, _CMP_LE_OQ),
+                        _mm256_cmp_ps(_mm256_and_ps(back, abs_mask), eps, _CMP_LE_OQ)));
+                    in_plane |= coplanar;
+                    done |= coplanar;
+                    crossing &= ~coplanar;
+                }
+
+                const __m256 diff = _mm256_sub_ps(front, back);
+                const unsigned starts_behind = crossing
+                    & (unsigned)_mm256_movemask_ps(_mm256_cmp_ps(diff, zero, _CMP_LT_OQ));
+                const unsigned starts_front = crossing & ~starts_behind;
+                __m256 frac = _mm256_div_ps(front, diff);
+                frac = _mm256_blendv_ps(frac, zero, _mm256_cmp_ps(frac, zero, _CMP_LT_OQ));
+                frac = _mm256_blendv_ps(frac, one, _mm256_cmp_ps(frac, one, _CMP_GT_OQ));
+                const __m256 mx = _mm256_add_ps(sx, _mm256_mul_ps(_mm256_sub_ps(ex, sx), frac));
+                const __m256 my = _mm256_add_ps(sy, _mm256_mul_ps(_mm256_sub_ps(ey, sy), frac));
+                const __m256 mz = _mm256_add_ps(sz, _mm256_mul_ps(_mm256_sub_ps(ez, sz), frac));
+
+                // the far parts wait below everything the near parts lead to
+                if (starts_front)
+                    stack[depth++] = {mx, my, mz, ex, ey, ez, tn->children[1], starts_front};
+                if (starts_behind)
+                    stack[depth++] = {mx, my, mz, ex, ey, ez, tn->children[0], starts_behind};
+                const unsigned near_front = in_front | starts_front;
+                const unsigned near_behind = behind | starts_behind;
+                const __m256 cut = lane_mask(crossing);
+                ex = _mm256_blendv_ps(ex, mx, cut);
+                ey = _mm256_blendv_ps(ey, my, cut);
+                ez = _mm256_blendv_ps(ez, mz, cut);
+                if (near_front && near_behind)
+                    stack[depth++] = {sx, sy, sz, ex, ey, ez, tn->children[1], near_behind};
+                node = tn->children[near_front ? 0 : 1];
+                mask = near_front ? near_front : near_behind;
+            }
+
+            // a leaf: node holds its contents
+            if (mask)
+            {
+                if (node == contents_sky)
+                {
+                    sky |= mask;
+                    done |= mask;
+                }
+                else if (node == contents_solid)
+                {
+                    done |= mask;
+                }
+                else
+                {
+                    const __m256i leaf = _mm256_set1_epi32(node);
+                    const __m256i unset = _mm256_cmpeq_epi32(linecontent, _mm256_setzero_si256());
+                    const __m256i same = _mm256_cmpeq_epi32(linecontent, leaf);
+                    done |= mask & ~(unsigned)_mm256_movemask_ps(
+                        _mm256_castsi256_ps(_mm256_or_si256(unset, same)));
+                    linecontent = _mm256_blendv_epi8(
+                        linecontent, leaf,
+                        _mm256_and_si256(unset, _mm256_castps_si256(lane_mask(mask))));
+                }
+            }
+
+            mask = 0;
+            while (depth > 0 && !mask)
+                mask = stack[--depth].mask & ~done;
+            if (!mask)
+                break;
+            const packet_frame &next = stack[depth];
+            node = next.node;
+            sx = next.sx;
+            sy = next.sy;
+            sz = next.sz;
+            ex = next.ex;
+            ey = next.ey;
+            ez = next.ez;
+        }
+
+        for (; in_plane; in_plane &= in_plane - 1)
+        {
+            const int lane = cpu::lowest_bit(in_plane);
+            if (test_line(state, start, vec3v{stop_x[lane], stop_y[lane], stop_z[lane]}) == contents_sky)
+                sky |= 1u << lane;
+        }
+        return sky;
     }
 
     // ===== light cull =====
@@ -425,6 +581,19 @@ namespace rad
     {
         for (int i = first; i < first + count; i++)
             out.push_back(i * 2);
+    }
+
+    unsigned test_line_sky8(const rad_state &state, const vec3v &start, const float *stop_x,
+                            const float *stop_y, const float *stop_z, unsigned lanes)
+    {
+        unsigned sky = 0;
+        for (int i = 0; i < 8; i++)
+        {
+            if ((lanes >> i & 1)
+                && test_line(state, start, vec3v{stop_x[i], stop_y[i], stop_z[i]}) == contents_sky)
+                sky |= 1u << i;
+        }
+        return sky;
     }
 
     unsigned shade_lights8(const light_cull_table &, const int *, int, const vec3v &, const vec3v &, float *)

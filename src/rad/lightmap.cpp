@@ -2673,6 +2673,43 @@ namespace rad
                 collect_reaching_lights(state, pos, normal, step, *vis_lightleafs, reaching);
             const bool shade_packets = culled && !lighting_diversify && !shadowtests_active;
 
+            // the shadow tests need the point where a ray enters the sky, which
+            // only the scalar trace reports
+            const bool sky_packets = !shadowtests_active && packet_trace_available(state);
+            thread_local std::vector<byte> sun_visible;
+            thread_local std::vector<byte> sky_visible;
+            bool sky_traced = false; // sky_visible holds this sample's rays
+            auto trace_sky = [&](const vec3v *normals, int count, std::vector<byte> &visible)
+            {
+                visible.assign((size_t)count, 0);
+                float x[8], y[8], z[8];
+                int slot[8];
+                unsigned lanes = 0;
+                auto flush = [&]()
+                {
+                    const unsigned sky = test_line_sky8(state, pos, x, y, z, (1u << lanes) - 1u);
+                    for (unsigned k = 0; k < lanes; k++)
+                        visible[(size_t)slot[k]] = (byte)(sky >> k & 1);
+                    lanes = 0;
+                };
+                for (int j = 0; j < count; j++)
+                {
+                    if (-math::dot(normal, normals[j]) <= math::normal_epsilon)
+                        continue;
+                    vec3v stop;
+                    math::scale(normals[j], -bogus_range, stop);
+                    math::add(pos, stop, stop);
+                    x[lanes] = stop[0];
+                    y[lanes] = stop[1];
+                    z[lanes] = stop[2];
+                    slot[lanes] = j;
+                    if (++lanes == 8)
+                        flush();
+                }
+                if (lanes)
+                    flush();
+            };
+
             const int leaf_count = culled ? (reaching.empty() ? 0 : 1)
                 : vis_lightleafs
                 ? (int)vis_lightleafs->size()
@@ -2743,6 +2780,8 @@ namespace rad
                                     // check intensity
                                     if (!(l->intensity[0] || l->intensity[1] || l->intensity[2]))
                                         continue;
+                                    if (sky_packets)
+                                        trace_sky(l->sunnormals, l->numsunnormals, sun_visible);
                                     // loop over the normals
                                     for (int j = 0; j < l->numsunnormals; j++)
                                     {
@@ -2758,7 +2797,8 @@ namespace rad
                                         math::add(pos, delta, delta);
                                         vec3v skyhit;
                                         math::copy(delta, skyhit);
-                                        if (test_line(state, pos, delta, &skyhit[0]) != contents_sky)
+                                        if (sky_packets ? !sun_visible[(size_t)j]
+                                                        : test_line(state, pos, delta, &skyhit[0]) != contents_sky)
                                         {
                                             continue; // occluded
                                         }
@@ -2815,6 +2855,11 @@ namespace rad
                                     int skylevel = state.options.softsky ? skylevel_softsky_on : skylevel_softsky_off;
                                     const vec3v *skynormals = state.skynormals[skylevel].data();
                                     const vec_t *skyweights = state.skynormalsizes[skylevel].data();
+                                    if (sky_packets && !sky_traced)
+                                    {
+                                        trace_sky(skynormals, state.numskynormals[skylevel], sky_visible);
+                                        sky_traced = true;
+                                    }
                                     for (int j = 0; j < state.numskynormals[skylevel]; j++)
                                     {
                                         // make sure the angle is okay
@@ -2829,7 +2874,8 @@ namespace rad
                                         math::add(pos, delta, delta);
                                         vec3v skyhit;
                                         math::copy(delta, skyhit);
-                                        if (test_line(state, pos, delta, &skyhit[0]) != contents_sky)
+                                        if (sky_packets ? !sky_visible[(size_t)j]
+                                                        : test_line(state, pos, delta, &skyhit[0]) != contents_sky)
                                         {
                                             continue; // occluded
                                         }

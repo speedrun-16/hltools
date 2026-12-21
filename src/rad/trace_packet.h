@@ -39,6 +39,11 @@ namespace rad
                                 const float *stop_x, const float *stop_y, const float *stop_z,
                                 unsigned lanes);
 
+    // bit i is set when test_line(start, stop i) == contents_sky
+    unsigned test_line_sky8(const rad_state &state, const math::vec3v &start,
+                            const float *stop_x, const float *stop_y, const float *stop_z,
+                            unsigned lanes);
+
     // appends light * 2 + far for every light in [first, first + count) that
     // may reach the sample, in order. far means the shadow ray is known to end
     // at the light origin
