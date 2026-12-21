@@ -511,6 +511,7 @@ namespace rad
 
         // world tracing structure for light occlusion
         std::vector<tnode> tnodes;
+        int tnode_depth = 0; // nodes on the longest root to leaf path
 
         // opaque entity tracing structures
         std::vector<opaque_face> opaquefaces;

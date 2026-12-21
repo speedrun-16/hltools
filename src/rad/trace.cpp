@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 
@@ -16,41 +17,57 @@ namespace rad
     namespace
     {
         // converts the disk node structure into the efficient tracing structure
-        void make_tnode(rad_state &state, int &tnode_next, const int nodenum)
+        // and returns what the parent has to point at. a subtree whose leaves
+        // all hold the same contents becomes that leaf: splitting a segment
+        // further inside it can not change what the segment crosses, and the
+        // split points only reach nodes below the split
+        int make_tnode(rad_state &state, const int nodenum, const int depth)
         {
-            tnode *t = &state.tnodes[(size_t)tnode_next++];
-
             const format::dnode_t *node = &state.map->nodes[(size_t)nodenum];
             const plane *pl = &state.planes[(size_t)node->planenum];
 
-            t->type = pl->type;
-            math::copy(pl->normal, t->normal);
+            tnode t{};
+            t.type = pl->type;
+            math::copy(pl->normal, t.normal);
             if (pl->normal[pl->type % 3] < 0)
             {
                 if (pl->type < 3)
                     logging::warn("MakeTnode: negative plane");
             }
-            t->dist = pl->dist;
+            t.dist = pl->dist;
 
+            // the slot comes first so the array stays in depth first order
+            const size_t index = state.tnodes.size();
+            state.tnodes.push_back(t);
+            int children[2];
             for (int i = 0; i < 2; i++)
             {
                 if (node->children[i] < 0)
-                    t->children[i] = state.map->leafs[(size_t)(-node->children[i] - 1)].contents;
+                    children[i] = state.map->leafs[(size_t)(-node->children[i] - 1)].contents;
                 else
-                {
-                    t->children[i] = tnode_next;
-                    make_tnode(state, tnode_next, node->children[i]);
-                }
+                    children[i] = make_tnode(state, node->children[i], depth + 1);
             }
+            if (children[0] == children[1] && children[0] < 0 && index != 0)
+            {
+                state.tnodes.pop_back(); // its subtrees are leaves by now too
+                return children[0];
+            }
+            state.tnodes[index].children[0] = children[0];
+            state.tnodes[index].children[1] = children[1];
+            state.tnode_depth = std::max(state.tnode_depth, depth);
+            return (int)index;
         }
     }
 
     // loads the node structure out of the bsp to be used for light occlusion
     void make_tnodes(rad_state &state)
     {
-        state.tnodes.resize(state.map->nodes.size() + 1);
-        int tnode_next = 0;
-        make_tnode(state, tnode_next, 0);
+        state.tnodes.clear();
+        state.tnodes.reserve(state.map->nodes.size());
+        state.tnode_depth = 0;
+        make_tnode(state, 0, 1);
+        logging::file("light tracing: %zu of %zu bsp nodes kept, depth %d\n",
+                      state.tnodes.size(), state.map->nodes.size(), state.tnode_depth);
     }
 
     // ===== test line =====
