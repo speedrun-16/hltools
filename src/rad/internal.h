@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <atomic>
 #include <functional>
 #include <mutex>
 #include <string>
@@ -723,7 +724,11 @@ namespace rad
     // ===== transferscpp =====
 
     int find_transfer_offset_patchnum(transfer_index *t_index, const patch *pt, const unsigned patchnum);
-    void run_transfer_scales(rad_state &state); // make_scales / make_rgb_scales over all patches
+    // make_scales / make_rgb_scales over all patches. with background_done it
+    // runs behind another phase that owns the console line: it counts the
+    // finished patches there instead of drawing a bar
+    void run_transfer_scales(rad_state &state, std::atomic<int> *background_done = nullptr);
+    bool gpu_transfers_requested(const rad_state &state);
     void dump_transfers_memory_usage(const rad_state &state);
     bool read_transfers(rad_state &state, const char *transferfile, long numpatches);
     void write_transfers(rad_state &state, const char *transferfile, long total_patches);
@@ -731,7 +736,7 @@ namespace rad
     // ===== vismatrixcpp / sparsecpp / nomatrixcpp =====
 
     void make_scales_vismatrix(rad_state &state);
-    void make_scales_sparse_vismatrix(rad_state &state);
+    void make_scales_sparse_vismatrix(rad_state &state, std::atomic<int> *background_done = nullptr);
     // the sparse patch visibility only reads geometry, so with -gpu it is
     // built on the cpu while the gather keeps the gpu busy;
     // make_scales_sparse_vismatrix then reuses it

@@ -802,7 +802,7 @@ namespace rad
         state.sparse_columns_prebuilt = true;
     }
 
-    void make_scales_sparse_vismatrix(rad_state &state)
+    void make_scales_sparse_vismatrix(rad_state &state, std::atomic<int> *background_done)
     {
         err::require((int)state.num_patches < max_sparse_vismatrix_patches,
                      "make_scales_sparse_vismatrix: exceeded MAX_SPARSE_VISMATRIX_PATCHES");
@@ -813,14 +813,14 @@ namespace rad
         {
             // determine visibility between patches
             if (!state.sparse_columns_prebuilt)
-                build_vis_matrix(state, true);
+                build_vis_matrix(state, !background_done);
             state.sparse_columns_prebuilt = false;
             dump_vismatrix_info(state);
             state.check_vis_bit = check_vis_bit_sparse;
 
             create_final_transparency_arrays(state, "custom shadow array");
 
-            run_transfer_scales(state);
+            run_transfer_scales(state, background_done);
             free_vis_matrix(state);
             free_transparency_arrays(state);
 

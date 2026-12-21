@@ -851,35 +851,69 @@ namespace rad
             // below consumes the stored results
             bool gpu_lighting = false;
             // while the gpu gathers, the cpu is mostly idle: build the patch
-            // visibility for the bounces then (it reads geometry only, the
-            // direct lighting passes write lighting fields only)
-            std::thread visibility_worker;
+            // visibility and the transfers for the bounces then. both read
+            // patch geometry only, the direct lighting passes write lighting
+            // fields only, so neither sees the other's writes
+            std::thread bounce_worker;
             double visibility_seconds = 0.0;
+            double transfer_seconds = 0.0;
+            bool transfers_done = false;
+            std::atomic<int> transfer_patches{0};
+            std::atomic<bool> bounce_worker_finished{false};
             if (state.options.gpu)
                 gpu_lighting = gpu_gather_run(state, [&]()
                     {
                         if (!can_prebuild_sparse_vis_matrix(state))
                             return;
-                        visibility_worker = std::thread([&]()
+                        // the gpu transfers can not share the device with the gather
+                        const bool with_transfers = !gpu_transfers_requested(state);
+                        transfers_done = with_transfers;
+                        bounce_worker = std::thread([&, with_transfers]()
                             {
-                                const auto started = std::chrono::steady_clock::now();
+                                auto started = std::chrono::steady_clock::now();
+                                auto lap = [&]()
+                                {
+                                    const auto now = std::chrono::steady_clock::now();
+                                    const double seconds = std::chrono::duration<double>(now - started).count();
+                                    started = now;
+                                    return seconds;
+                                };
                                 prebuild_sparse_vis_matrix(state);
-                                visibility_seconds = std::chrono::duration<double>(
-                                    std::chrono::steady_clock::now() - started).count();
+                                visibility_seconds = lap();
+                                if (with_transfers)
+                                {
+                                    make_scales_sparse_vismatrix(state, &transfer_patches);
+                                    transfer_seconds = lap();
+                                }
+                                bounce_worker_finished = true;
                             });
                     });
             if (state.options.dumpgather)
                 state.gather_dump.resize(map.faces.size());
-            auto join_visibility_worker = [&]()
+            auto join_bounce_worker = [&]()
             {
-                if (!visibility_worker.joinable())
+                if (!bounce_worker.joinable())
                     return;
                 const auto waited = std::chrono::steady_clock::now();
-                visibility_worker.join();
+                if (!bounce_worker_finished)
+                {
+                    // the gpu was faster: show what is left
+                    progress::section("lighting");
+                    progress::begin("finishing bounce setup", (int)state.num_patches);
+                    while (!bounce_worker_finished)
+                    {
+                        progress::set(transfer_patches.load(std::memory_order_relaxed));
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    }
+                    progress::end();
+                }
+                bounce_worker.join();
                 const double wait_seconds = std::chrono::duration<double>(
                     std::chrono::steady_clock::now() - waited).count();
                 progress::summary("building patch visibility", "(during gpu gather)", visibility_seconds);
-                logging::file("      patch visibility overlapped the gpu gather; waited %.2fs for it\n",
+                if (transfers_done)
+                    progress::summary("computing light transfers", "(during gpu gather)", transfer_seconds);
+                logging::file("      bounce setup overlapped the gpu gather; waited %.2fs for it\n",
                               wait_seconds);
             };
             const int numfaces = (int)map.faces.size();
@@ -888,15 +922,13 @@ namespace rad
                 gpu_gather_begin_face(i);
                 build_facelights(state, i);
             };
-            // with the gpu gather done, the direct lighting pass is cpu only
-            // while the light transfers are mostly gpu work: run the pass in
-            // the background during the transfers. the transfers read patch
-            // geometry and the patch visibility only, the pass writes face and
-            // patch lighting only, so neither sees the other's writes
-            const bool transfers_during_lighting = gpu_lighting && state.options.numbounce > 0;
+            // transfers that did not already run behind the gather run together
+            // with the direct lighting pass, which only consumes its results
+            const bool transfers_during_lighting =
+                gpu_lighting && state.options.numbounce > 0 && !transfers_done;
             if (transfers_during_lighting)
             {
-                join_visibility_worker();
+                join_bounce_worker();
                 std::atomic<int> lit_faces{0};
                 double lighting_seconds = 0.0;
                 std::thread lighting_worker([&]()
@@ -942,7 +974,7 @@ namespace rad
             }
             if (gpu_lighting)
                 gpu_gather_finish(state);
-            join_visibility_worker();
+            join_bounce_worker();
 
             if (state.options.dumpgather)
             {
@@ -977,7 +1009,7 @@ namespace rad
             {
                 // build transfer lists; the "building patch visibility" and
                 // "computing light transfers" bars are drawn from inside
-                if (!transfers_during_lighting)
+                if (!transfers_during_lighting && !transfers_done)
                     make_scales_stub(state);
 
                 // these arrays are only used in collect_light, gather_light and bounce_light

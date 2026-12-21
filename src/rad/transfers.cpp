@@ -1046,8 +1046,32 @@ namespace rad
     }
 #endif
 
-    void run_transfer_scales(rad_state &state)
+    bool gpu_transfers_requested(const rad_state &state)
     {
+#ifdef HLTOOLS_GPU_ENABLED
+        const char *env = std::getenv("HLTOOLS_GPU_TRANSFERS");
+        return state.options.gpu && !state.options.rgb_transfers && env && *env && *env != '0';
+#else
+        (void)state;
+        return false;
+#endif
+    }
+
+    void run_transfer_scales(rad_state &state, std::atomic<int> *background_done)
+    {
+        auto run_items = [&](const std::function<void(int)> &item)
+        {
+            if (!background_done)
+            {
+                threads::run_phase("lighting", "computing light transfers", (int)state.num_patches, item);
+                return;
+            }
+            threads::run((int)state.num_patches, [&](int i)
+                         {
+                             item(i);
+                             background_done->fetch_add(1, std::memory_order_relaxed);
+                         });
+        };
         if (state.options.rgb_transfers)
         {
             sparse_transpose transpose;
@@ -1058,14 +1082,17 @@ namespace rad
                 tp = &transpose;
             }
             transfer_stats stats;
-            threads::run_phase("lighting", "computing light transfers", (int)state.num_patches,
-                               [&](int i) { make_rgb_scales_item(state, tp, stats, i); });
+            run_items([&](int i) { make_rgb_scales_item(state, tp, stats, i); });
             stats.flush_to(state);
         }
         else
         {
 #ifdef HLTOOLS_GPU_ENABLED
-            if (state.options.gpu && gpu_make_scales(state))
+            // the cpu loop walks the sparse visible pairs directly and beats
+            // the kernel with its uploads and readbacks by a wide margin
+            // (celerior: 0.6s against 3.7s), and it is exact. the kernel stays
+            // behind an env switch for comparison
+            if (gpu_transfers_requested(state) && gpu_make_scales(state))
             {
                 return;
             }
@@ -1078,8 +1105,7 @@ namespace rad
                 tp = &transpose;
             }
             transfer_stats stats;
-            threads::run_phase("lighting", "computing light transfers", (int)state.num_patches,
-                               [&](int i) { make_scales_item(state, tp, stats, i); });
+            run_items([&](int i) { make_scales_item(state, tp, stats, i); });
             stats.flush_to(state);
         }
     }
